@@ -47,11 +47,10 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# Instrument FastAPI with Logfire if configured
-if settings.logfire_token:
-    import logfire
-
-    logfire.instrument_fastapi(app)
+# NOTE: logfire.instrument_fastapi(app) is disabled. With fastapi 0.168.x +
+# logfire 6.2.x it crashes app startup (lifespan dependencies are solved with
+# request=None -> AttributeError in logfire's patched_solve_dependencies).
+# Re-enable once fastapi/logfire are pinned to a compatible pair.
 
 # Configure CORS
 app.add_middleware(

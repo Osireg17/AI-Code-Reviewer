@@ -195,8 +195,8 @@ class TestGetFullFile:
             mock_get_file.assert_called_once_with(mock_run_context, file_path, "head")
 
     @pytest.mark.asyncio
-    async def test_get_full_file_failure(self, mock_run_context):
-        """Test failure in fetching full file content."""
+    async def test_get_full_file_not_found_returns_error(self, mock_run_context):
+        """Test a missing file returns a tool result instead of aborting the review."""
         file_path = "src/main.py"
 
         with patch("src.tools.github_tools.get_full_file") as mock_get_file:
@@ -204,11 +204,9 @@ class TestGetFullFile:
                 status=404, data={"message": "Not Found"}, headers={}
             )
 
-            # Verify exception is raised
-            with pytest.raises(GithubException) as exc_info:
-                await get_full_file(mock_run_context, file_path)
+            result = await get_full_file(mock_run_context, file_path)
 
-            assert exc_info.value.status == 404
+            assert result == "[Error: File not found at head: src/main.py]"
             mock_get_file.assert_called_once_with(mock_run_context, file_path, "head")
 
 

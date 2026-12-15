@@ -291,6 +291,8 @@ async def get_full_file(
     # Determine SHA based on ref
     sha = pr.head.sha if ref == "head" else pr.base.sha
 
+    logger.info(f"get_full_file: path={file_path!r} ref={ref} sha={sha}")
+
     # Get file content
     content = repo.get_contents(file_path, ref=sha)
 

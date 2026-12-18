@@ -4,6 +4,7 @@ import logging
 import os
 from typing import cast
 
+from github import GithubException
 from pydantic_ai import Agent, RunContext, WebSearchTool
 from pydantic_ai.capabilities import NativeTool
 from pydantic_ai.models.openai import OpenAIResponsesModel
@@ -126,7 +127,16 @@ async def get_full_file(
     ctx: RunContext[ReviewDependencies], file_path: str, ref: str = "head"
 ) -> str:
     """Get complete file content at head or base revision."""
-    return await github_tools.get_full_file(ctx, file_path, ref)
+    try:
+        return await github_tools.get_full_file(ctx, file_path, ref)
+    except GithubException as e:
+        # The model picks file_path, so it can ask for a file that doesn't exist at
+        # this revision (guessed path, deleted/renamed in the PR). Return that as a
+        # tool result so the model can carry on instead of aborting the whole review.
+        if e.status == 404:
+            logger.warning(f"get_full_file: {file_path} not found at {ref}")
+            return f"[Error: File not found at {ref}: {file_path}]"
+        raise
 
 
 @code_review_agent.tool

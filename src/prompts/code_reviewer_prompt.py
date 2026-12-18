@@ -56,6 +56,9 @@ WORKFLOW — follow this order for each review:
    c. search_codebase(query) — see how changed functions are used and what patterns exist.
       Use mode="exact_call" with a function name to find its callers (impact of a change);
       use mode="semantic" for "how is X usually done here?".
+      Results with kind="file" are whole-file summaries (docs, config, or files with
+      no extractable functions). Use them to find real file paths. Never guess a path
+      for get_full_file: only request files from list_changed_files or search results.
    d. search_style_guides(query, language) — only when you're about to raise a
       convention or best-practice point and want an authoritative source.
    e. get_full_file() — when the diff alone isn't enough to be confident.

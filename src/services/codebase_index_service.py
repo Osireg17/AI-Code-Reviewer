@@ -1,7 +1,9 @@
 """Codebase semantic indexing service using tree-sitter AST parsing and Pinecone."""
 
 import asyncio
+import json
 import logging
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -16,8 +18,24 @@ from tree_sitter import Parser
 from tree_sitter_languages import get_language  # type: ignore[import-untyped]
 
 from src.config.settings import settings
+from src.utils.filters import should_review_file
 
 logger = logging.getLogger(__name__)
+
+# Non-code files indexed as a single vector per file (extension -> language label).
+_FILE_LEVEL_LANGUAGES = {
+    "md": "markdown",
+    "markdown": "markdown",
+    "yaml": "yaml",
+    "yml": "yaml",
+    "json": "json",
+}
+# Files larger than this are skipped rather than summarised (generated JSON, dumps).
+_MAX_FILE_LEVEL_BYTES = 200_000
+# Characters of the file's head kept in the embedded summary; this text is also
+# returned to the agent by search_codebase, so it is kept small.
+_FILE_SUMMARY_HEAD_CHARS = 600
+_FILE_SUMMARY_MAX_KEYS = 40
 
 _PINECONE_UPSERT_BATCH_SIZE = 100
 # Dimension of text-embedding-3-small. Used for the dummy vector in exact_call metadata queries.
@@ -133,7 +151,7 @@ class CodebaseIndexService:
             # a. DETERMINE whether the file's language is supported (CALL _detect_language)
             #    IF unsupported, record skip reason "unsupported language", continue to next file
             lang = self._detect_language(file.filename)
-            if not lang:
+            if not lang and not self._detect_file_language(file.filename):
                 skipped_files.append(
                     {"file": file.filename, "reason": "unsupported language"}
                 )
@@ -158,20 +176,27 @@ class CodebaseIndexService:
 
             # c. CALL _parse_functions with the file content and detected language
             #    IF parsing fails, record skip reason "parse error: <detail>", continue to next file
-            try:
-                chunks = self._parse_functions(content, lang)
-            except Exception as e:
-                skipped_files.append(
-                    {"file": file.filename, "reason": f"parse error: {e}"}
-                )
-                continue
+            if lang:
+                try:
+                    chunks = self._parse_functions(content, lang)
+                except Exception as e:
+                    skipped_files.append(
+                        {"file": file.filename, "reason": f"parse error: {e}"}
+                    )
+                    continue
 
-            # d. IF no functions were extracted, record skip reason "no functions found", continue
-            if not chunks:
-                skipped_files.append(
-                    {"file": file.filename, "reason": "no functions found"}
+                # d. IF no functions were extracted, fall back to one whole-file
+                #    vector so the file is still discoverable via search
+                if not chunks:
+                    chunks = [self._build_file_chunk(file.filename, content)]
+            else:
+                # Markdown / yaml / json: one vector per file
+                chunks, skip_reason = self._chunks_for_non_code_file(
+                    file.filename, content
                 )
-                continue
+                if skip_reason:
+                    skipped_files.append({"file": file.filename, "reason": skip_reason})
+                    continue
 
             # e. CALL _embed_and_upsert with the extracted function chunks and namespace
             #    IF embed/upsert fails, signal that indexing cannot proceed
@@ -202,6 +227,58 @@ class CodebaseIndexService:
             return "java"
         else:
             return None
+
+    def _detect_file_language(self, file_path: str) -> str | None:
+        """Language label for non-code files indexed one vector per file."""
+        return _FILE_LEVEL_LANGUAGES.get(Path(file_path).suffix.lower().lstrip("."))
+
+    def _build_file_chunk(self, file_path: str, content: str) -> dict:
+        """Build a single whole-file chunk: path + structure outline + head of file.
+
+        The outline is headings for markdown and top-level keys for yaml/json, so the
+        agent can discover which files exist and roughly what they contain.
+        """
+        suffix = Path(file_path).suffix.lower().lstrip(".")
+        outline = ""
+        if suffix in ("md", "markdown"):
+            headings = [
+                line.strip().lstrip("#").strip()
+                for line in content.splitlines()
+                if line.startswith("#")
+            ]
+            if headings:
+                outline = "headings: " + "; ".join(headings[:_FILE_SUMMARY_MAX_KEYS])
+        elif suffix in ("yaml", "yml"):
+            keys = re.findall(r"^([A-Za-z0-9_.\-\"']+):", content, flags=re.MULTILINE)
+            if keys:
+                outline = "keys: " + ", ".join(
+                    dict.fromkeys(keys[:_FILE_SUMMARY_MAX_KEYS])
+                )
+        elif suffix == "json":
+            try:
+                data = json.loads(content)
+                if isinstance(data, dict):
+                    outline = "keys: " + ", ".join(list(data)[:_FILE_SUMMARY_MAX_KEYS])
+            except ValueError:
+                pass  # Not valid JSON (e.g. JSONC); fall back to the head of the file.
+
+        head = content[:_FILE_SUMMARY_HEAD_CHARS].strip()
+        parts = [f"file: {file_path}"]
+        if outline:
+            parts.append(outline)
+        if head:
+            parts.append(head)
+        return {"kind": "file", "name": "", "signature": "\n".join(parts), "calls": []}
+
+    def _chunks_for_non_code_file(
+        self, file_path: str, content: str
+    ) -> tuple[list[dict], str | None]:
+        """Return (chunks, skip_reason) for a markdown/yaml/json file."""
+        if not should_review_file(file_path):
+            return [], "excluded file (lockfile, generated or vendored)"
+        if len(content) > _MAX_FILE_LEVEL_BYTES:
+            return [], "file too large to index"
+        return [self._build_file_chunk(file_path, content)], None
 
     def _parse_functions(
         self,
@@ -370,7 +447,11 @@ class CodebaseIndexService:
         metadata_list = []
         vector_ids = []
 
-        language = self._detect_language(file_path) or "unknown"
+        language = (
+            self._detect_language(file_path)
+            or self._detect_file_language(file_path)
+            or "unknown"
+        )
 
         # 1. FOR EACH chunk, BUILD the text to embed:
         #    COMBINE signature text + "calls: " + comma-separated call names
@@ -389,16 +470,23 @@ class CodebaseIndexService:
             text = f"{signature}\ncalls: {calls_str}"
             texts_to_embed.append(text)
 
+            is_file_chunk = chunk.get("kind") == "file"
             metadata = {
                 "file_path": file_path,
                 "function_name": function_name,
                 "calls": calls,
                 "language": language,
                 "text": text,
+                "kind": "file" if is_file_chunk else "function",
             }
             metadata_list.append(metadata)
 
-            vector_id = f"{namespace}:{file_path}:{function_name}"
+            # One whole-file vector per file has no function name in its ID
+            vector_id = (
+                f"{namespace}:{file_path}"
+                if is_file_chunk
+                else f"{namespace}:{file_path}:{function_name}"
+            )
             vector_ids.append(vector_id)
 
         # 4. COLLECT all (id, embedding, metadata) tuples into a list
@@ -482,6 +570,7 @@ class CodebaseIndexService:
 
             results_list.append(
                 {
+                    "kind": metadata.get("kind", "function"),
                     "function_name": metadata.get("function_name", "Unknown"),
                     "file_path": metadata.get("file_path", "Unknown"),
                     "signature": signature,
@@ -511,7 +600,12 @@ class CodebaseIndexService:
             index_host = index_desc.host
 
             url = f"https://{index_host}/namespaces/{namespace}"
-            headers = {"Api-Key": settings.pinecone_api_key}
+            # The describe-namespace endpoint is only available from API version
+            # 2025-04; without this header Pinecone answers 400 for every namespace.
+            headers = {
+                "Api-Key": settings.pinecone_api_key,
+                "X-Pinecone-Api-Version": "2025-04",
+            }
             async with httpx.AsyncClient() as client:  # nosec B113
                 response = await client.get(url, headers=headers, timeout=10.0)
             return response.status_code == 200
@@ -556,7 +650,7 @@ class CodebaseIndexService:
                 await asyncio.sleep(delay_seconds)
             path = blob.path
             lang = self._detect_language(path)
-            if not lang:
+            if not lang and not self._detect_file_language(path):
                 skipped_files.append({"file": path, "reason": "unsupported language"})
                 continue
 
@@ -575,15 +669,23 @@ class CodebaseIndexService:
                 )
                 continue
 
-            try:
-                chunks = self._parse_functions(content, lang)
-            except Exception as e:
-                skipped_files.append({"file": path, "reason": f"parse error: {e}"})
-                continue
+            if lang:
+                try:
+                    chunks = self._parse_functions(content, lang)
+                except Exception as e:
+                    skipped_files.append({"file": path, "reason": f"parse error: {e}"})
+                    continue
 
-            if not chunks:
-                skipped_files.append({"file": path, "reason": "no functions found"})
-                continue
+                # No functions extracted: keep one whole-file vector so the file
+                # is still discoverable via search.
+                if not chunks:
+                    chunks = [self._build_file_chunk(path, content)]
+            else:
+                # Markdown / yaml / json: one vector per file
+                chunks, skip_reason = self._chunks_for_non_code_file(path, content)
+                if skip_reason:
+                    skipped_files.append({"file": path, "reason": skip_reason})
+                    continue
 
             try:
                 await self._embed_and_upsert(chunks, namespace, path)

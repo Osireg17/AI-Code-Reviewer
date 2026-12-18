@@ -227,6 +227,7 @@ async def test_embed_and_upsert_success_with_batching():
             "calls": ["call_a"],
             "language": "python",
             "text": "def func_one()\ncalls: call_a",
+            "kind": "function",
         },
     )
 
@@ -244,6 +245,7 @@ async def test_embed_and_upsert_success_with_batching():
             "calls": [],
             "language": "python",
             "text": "def func_three()\ncalls: ",
+            "kind": "function",
         },
     )
 
@@ -299,16 +301,20 @@ async def test_index_changed_files_success_flow():
     # 1. Removed file (should be skipped)
     # 2. Unsupported file (should be skipped)
     # 3. Supported python file with functions (should be indexed)
-    # 4. Supported python file with no functions (should be skipped)
-    # 5. Supported file that fails content fetching (should fail whole execution)
+    # 4. Supported python file with no functions (indexed as one whole-file vector)
+    # 5. Markdown file (indexed as one whole-file vector)
 
     file_removed = MagicMock()
     file_removed.filename = "old.py"
     file_removed.status = "removed"
 
     file_unsupported = MagicMock()
-    file_unsupported.filename = "doc.md"
+    file_unsupported.filename = "styles.css"
     file_unsupported.status = "modified"
+
+    file_doc = MagicMock()
+    file_doc.filename = "doc.md"
+    file_doc.status = "modified"
 
     file_valid = MagicMock()
     file_valid.filename = "main.py"
@@ -319,7 +325,13 @@ async def test_index_changed_files_success_flow():
     file_empty.status = "added"
 
     pr = MagicMock()
-    pr.get_files.return_value = [file_removed, file_unsupported, file_valid, file_empty]
+    pr.get_files.return_value = [
+        file_removed,
+        file_unsupported,
+        file_valid,
+        file_empty,
+        file_doc,
+    ]
     pr.base.repo.owner.login = "Owner"
     pr.base.repo.name = "Repo"
     pr.head.sha = "commitsha123"
@@ -332,11 +344,16 @@ async def test_index_changed_files_success_flow():
     github_file_empty = MagicMock()
     github_file_empty.decoded_content = b"# Just comments"
 
+    github_file_doc = MagicMock()
+    github_file_doc.decoded_content = b"# Title\n\nSome docs"
+
     def get_contents_side_effect(filename, ref):
         if filename == "main.py":
             return github_file_valid
         if filename == "empty.py":
             return github_file_empty
+        if filename == "doc.md":
+            return github_file_doc
         return None
 
     repo.get_contents.side_effect = get_contents_side_effect
@@ -357,8 +374,8 @@ async def test_index_changed_files_success_flow():
         result = await service.index_changed_files(repo, pr)
 
         # Assertions on indexing results
-        assert result.files_indexed == 1
-        assert len(result.files_skipped) == 3
+        assert result.files_indexed == 3
+        assert len(result.files_skipped) == 2
 
         # Verify skipped reasons
         assert result.files_skipped[0] == {
@@ -366,20 +383,20 @@ async def test_index_changed_files_success_flow():
             "reason": "file removed — vectors deleted",
         }
         assert result.files_skipped[1] == {
-            "file": "doc.md",
+            "file": "styles.css",
             "reason": "unsupported language",
         }
-        assert result.files_skipped[2] == {
-            "file": "empty.py",
-            "reason": "no functions found",
-        }
 
-        # Verify embedding call
-        mock_embed.assert_called_once_with(
-            [{"name": "run", "signature": "def run()", "calls": []}],
-            "owner__repo",
-            "main.py",
-        )
+        # Function chunks for main.py; whole-file chunks for empty.py and doc.md
+        embedded = {c.args[2]: c.args[0] for c in mock_embed.call_args_list}
+        assert set(embedded) == {"main.py", "empty.py", "doc.md"}
+        assert embedded["main.py"] == [
+            {"name": "run", "signature": "def run()", "calls": []}
+        ]
+        for path in ("empty.py", "doc.md"):
+            assert len(embedded[path]) == 1
+            assert embedded[path][0]["kind"] == "file"
+            assert embedded[path][0]["signature"].startswith(f"file: {path}")
 
 
 @pytest.mark.asyncio
@@ -676,7 +693,10 @@ async def test_namespace_exists_returns_true_on_200(mock_settings) -> None:
     assert result is True
     mock_client.get.assert_called_once_with(
         "https://test-host.pinecone.io/namespaces/test-namespace",
-        headers={"Api-Key": "test-key"},  # pragma: allowlist secret
+        headers={
+            "Api-Key": "test-key",  # pragma: allowlist secret
+            "X-Pinecone-Api-Version": "2025-04",
+        },
         timeout=10.0,
     )
 
@@ -907,3 +927,197 @@ async def test_index_full_repo_with_delay(mock_sleep):
 
     assert result.files_indexed == 1
     mock_sleep.assert_called_once_with(2.5)
+
+
+# ==========================================
+# FILE-LEVEL (ONE VECTOR PER FILE) TESTS
+# ==========================================
+
+
+def test_build_file_chunk_markdown_lists_headings():
+    service = CodebaseIndexService()
+
+    chunk = service._build_file_chunk(
+        "docs/README.md", "# Title\n\nintro\n\n## Setup\n\nsteps"
+    )
+
+    assert chunk["kind"] == "file"
+    assert chunk["calls"] == []
+    assert chunk["signature"].startswith("file: docs/README.md")
+    assert "headings: Title; Setup" in chunk["signature"]
+
+
+def test_build_file_chunk_yaml_lists_top_level_keys():
+    service = CodebaseIndexService()
+
+    chunk = service._build_file_chunk(
+        ".github/workflows/ci.yml",
+        "name: CI\non:\n  push:\njobs:\n  test:\n    runs-on: x\n",
+    )
+
+    assert "keys: name, on, jobs" in chunk["signature"]
+
+
+def test_build_file_chunk_json_lists_top_level_keys():
+    service = CodebaseIndexService()
+
+    chunk = service._build_file_chunk(
+        "package.json", '{"name": "x", "scripts": {"test": "t"}, "version": "1"}'
+    )
+
+    assert "keys: name, scripts, version" in chunk["signature"]
+
+
+def test_build_file_chunk_invalid_json_falls_back_to_head():
+    service = CodebaseIndexService()
+
+    chunk = service._build_file_chunk("tsconfig.json", '{ // comment\n "a": 1 }')
+
+    assert "keys:" not in chunk["signature"]
+    assert "// comment" in chunk["signature"]
+
+
+def test_build_file_chunk_truncates_long_content():
+    service = CodebaseIndexService()
+
+    chunk = service._build_file_chunk("notes.md", "x" * 50_000)
+
+    assert len(chunk["signature"]) < 1_000
+
+
+def test_chunks_for_non_code_file_skips_excluded_and_oversized():
+    service = CodebaseIndexService()
+
+    chunks, reason = service._chunks_for_non_code_file("pnpm-lock.yaml", "a: 1")
+    assert chunks == []
+    assert reason is not None and "excluded" in reason
+
+    chunks, reason = service._chunks_for_non_code_file("data.json", "x" * 300_000)
+    assert chunks == []
+    assert reason == "file too large to index"
+
+    chunks, reason = service._chunks_for_non_code_file("README.md", "# Hi")
+    assert len(chunks) == 1
+    assert reason is None
+
+
+@pytest.mark.asyncio
+async def test_embed_and_upsert_file_chunk_id_and_metadata():
+    service = CodebaseIndexService()
+    service.index = MagicMock()
+    service.pc = MagicMock()
+    service.embeddings = MagicMock()
+    service.embeddings.aembed_documents = AsyncMock(return_value=[[0.1, 0.2]])
+    chunk = {"kind": "file", "name": "", "signature": "file: README.md", "calls": []}
+
+    await service._embed_and_upsert([chunk], "owner__repo", "README.md")
+
+    vector_id, _, metadata = service.index.upsert.call_args.kwargs["vectors"][0]
+    assert vector_id == "owner__repo:README.md"
+    assert metadata["kind"] == "file"
+    assert metadata["language"] == "markdown"
+    assert metadata["calls"] == []
+
+
+@pytest.mark.asyncio
+async def test_index_full_repo_indexes_markdown_yaml_json_and_skips_lockfiles():
+    service = CodebaseIndexService()
+    service.pc = MagicMock()
+    service.index = MagicMock()
+    service.embeddings = MagicMock()
+
+    repo = MagicMock()
+    repo.owner.login = "Owner"
+    repo.name = "Repo"
+    contents = {
+        "README.md": b"# Project",
+        "ci.yml": b"name: CI\n",
+        "package.json": b'{"name": "x"}',
+        "pnpm-lock.yaml": b"lockfileVersion: 9\n",
+    }
+    elements = []
+    for path in contents:
+        elem = MagicMock()
+        elem.type = "blob"
+        elem.path = path
+        elements.append(elem)
+    repo.get_git_tree.return_value = MagicMock(tree=elements)
+
+    def get_contents(path, ref):
+        return MagicMock(decoded_content=contents[path])
+
+    repo.get_contents.side_effect = get_contents
+
+    with patch.object(
+        service, "_embed_and_upsert", new_callable=AsyncMock
+    ) as mock_embed:
+        result = await service.index_full_repo(repo)
+
+    assert result.files_indexed == 3
+    assert [c.args[2] for c in mock_embed.call_args_list] == [
+        "README.md",
+        "ci.yml",
+        "package.json",
+    ]
+    assert [s["file"] for s in result.files_skipped] == ["pnpm-lock.yaml"]
+
+
+@pytest.mark.asyncio
+async def test_index_full_repo_code_file_without_functions_gets_file_chunk():
+    service = CodebaseIndexService()
+    service.pc = MagicMock()
+    service.index = MagicMock()
+    service.embeddings = MagicMock()
+
+    repo = MagicMock()
+    repo.owner.login = "Owner"
+    repo.name = "Repo"
+    elem = MagicMock()
+    elem.type = "blob"
+    elem.path = "packages/agent/src/chatAgent.ts"
+    repo.get_git_tree.return_value = MagicMock(tree=[elem])
+    repo.get_contents.return_value = MagicMock(
+        decoded_content=b"export const chatAgent = {}"
+    )
+
+    with (
+        patch.object(service, "_parse_functions", return_value=[]),
+        patch.object(
+            service, "_embed_and_upsert", new_callable=AsyncMock
+        ) as mock_embed,
+    ):
+        result = await service.index_full_repo(repo)
+
+    assert result.files_indexed == 1
+    chunks = mock_embed.call_args.args[0]
+    assert chunks[0]["kind"] == "file"
+    assert "packages/agent/src/chatAgent.ts" in chunks[0]["signature"]
+
+
+@pytest.mark.asyncio
+@patch.object(CodebaseIndexService, "is_available", return_value=True)
+async def test_search_codebase_results_include_kind(mock_is_available):
+    service = CodebaseIndexService()
+    service.index = MagicMock()
+    service.embeddings = MagicMock()
+    service.embeddings.aembed_query = AsyncMock(return_value=[0.1] * 4)
+    file_match = MagicMock(score=0.9)
+    file_match.metadata = {
+        "file_path": "README.md",
+        "function_name": "",
+        "text": "file: README.md\ncalls: ",
+        "calls": [],
+        "kind": "file",
+    }
+    func_match = MagicMock(score=0.8)
+    func_match.metadata = {
+        "file_path": "a.py",
+        "function_name": "f",
+        "text": "def f()\ncalls: ",
+        "calls": [],
+    }  # legacy vector without "kind"
+    service.index.query.return_value = MagicMock(matches=[file_match, func_match])
+
+    results = await service.search_codebase("readme", "owner__repo")
+
+    assert [r["kind"] for r in results] == ["file", "function"]

@@ -74,7 +74,7 @@ async def test_url_variants_match(ctx):
     assert "https://a.dev/x" in out
 
 
-async def test_missing_sources_is_marked_unverified(ctx):
+async def test_answer_without_verified_sources_is_withheld(ctx):
     out = await ask(ctx, "q", cited=["https://a.dev/x"], sources=None)
     assert (
         out == "Five seconds.\n\nSources: none verified. Do not cite this in a comment."

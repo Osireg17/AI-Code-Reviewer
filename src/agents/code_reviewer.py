@@ -5,15 +5,14 @@ import os
 from typing import cast
 
 from github import GithubException
-from pydantic_ai import Agent, RunContext, WebSearchTool
-from pydantic_ai.capabilities import NativeTool
+from pydantic_ai import Agent, RunContext
 from pydantic_ai.models.openai import OpenAIResponsesModel
 
 from src.config.settings import settings
 from src.models.dependencies import ReviewDependencies
 from src.models.outputs import CodeReviewResult
 from src.prompts.code_reviewer_prompt import SYSTEM_PROMPT
-from src.tools import conversation_tools, github_tools, rag_tools
+from src.tools import conversation_tools, github_tools, rag_tools, research_tools
 from src.tools.codebase_search_tools import search_codebase as _search
 
 logger = logging.getLogger(__name__)
@@ -37,7 +36,6 @@ code_review_agent = Agent(
     output_type=CodeReviewResult,
     instructions=SYSTEM_PROMPT,
     retries=settings.max_retries,
-    capabilities=[NativeTool(WebSearchTool())],
 )
 
 
@@ -191,6 +189,24 @@ async def search_style_guides(
         search_style_guides(query="naming conventions for constants", language="java")
     """
     return await rag_tools.search_style_guides(ctx, query, language, top_k)
+
+
+@code_review_agent.tool
+async def research_docs(ctx: RunContext[ReviewDependencies], question: str) -> str:
+    """Look up public documentation for a library or framework.
+
+    A separate agent searches the web. It cannot see this pull request, so the
+    question must stand on its own. Never put code, internal names or secrets
+    from the PR in it.
+
+    Args:
+        question: One line, at most 300 characters, about a public library
+            (e.g. "What is the default timeout of httpx.AsyncClient?")
+
+    Returns:
+        A short answer with source links, or why it is unavailable
+    """
+    return await research_tools.research_docs(ctx, question)
 
 
 @code_review_agent.tool

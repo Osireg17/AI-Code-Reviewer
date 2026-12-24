@@ -76,9 +76,10 @@ async def test_url_variants_match(ctx):
 
 async def test_answer_without_verified_sources_is_withheld(ctx):
     out = await ask(ctx, "q", cited=["https://a.dev/x"], sources=None)
-    assert (
-        out == "Five seconds.\n\nSources: none verified. Do not cite this in a comment."
+    assert out == (
+        "Research unavailable: no verified sources. Continue the review without it."
     )
+    assert "Five seconds." not in out
 
 
 @pytest.mark.parametrize("question", ["", "  ", "a\nb", "x" * 301])
@@ -92,7 +93,9 @@ async def test_rejects_bad_questions_without_logging_them(ctx, question, caplog)
 
 
 async def test_accepts_300_characters(ctx):
-    assert (await ask(ctx, "x" * 300)).startswith("Five seconds.")
+    url = "https://a.dev/x"
+    out = await ask(ctx, "x" * 300, cited=[url], sources=[url])
+    assert out.startswith("Five seconds.")
 
 
 async def test_cap_holds_for_parallel_calls(ctx):
@@ -103,8 +106,9 @@ async def test_cap_holds_for_parallel_calls(ctx):
 
 
 async def test_repeat_question_is_cached(ctx):
-    first = await ask(ctx, "q")
-    assert await ask(ctx, "q") == first
+    url = "https://a.dev/x"
+    first = await ask(ctx, "q", cited=[url], sources=[url])
+    assert await ask(ctx, "q", cited=[url], sources=[url]) == first
     assert ctx.deps._cache["research_calls"] == 1
 
 
@@ -171,11 +175,18 @@ async def test_strips_openai_citation_markers(ctx):
     marker = "\ue200cite\ue202turn3view0\ue202turn3view1\ue201"
     parts = [
         NativeToolCallPart("web_search", {"type": "search"}, tool_call_id="1"),
-        NativeToolReturnPart("web_search", {"status": "completed"}, tool_call_id="1"),
+        NativeToolReturnPart(
+            "web_search",
+            {"status": "completed", "sources": [{"url": "https://a.dev/x"}]},
+            tool_call_id="1",
+        ),
     ]
 
     def respond(messages, info):
-        answer = {"answer": f"Check the audience. {marker}\nDone.", "source_urls": []}
+        answer = {
+            "answer": f"Check the audience. {marker}\nDone.",
+            "source_urls": ["https://a.dev/x"],
+        }
         return ModelResponse(
             parts=[*parts, ToolCallPart(info.output_tools[0].name, answer)]
         )

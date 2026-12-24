@@ -131,9 +131,7 @@ async def research_docs(ctx: RunContext[ReviewDependencies], question: str) -> s
             listed = "\n".join(f"- {url}" for url in sources)
             answer = f"{text}\n\nSources:\n{listed}"
         else:
-            answer = (
-                f"{text}\n\n" "Sources: none verified. Do not cite this in a comment."
-            )
+            answer = f"{text}\n\nSources: none verified. Do not cite this in a comment."
     except Exception:
         logger.warning("Research lookup failed", exc_info=True)
         return _unavailable("lookup failed")

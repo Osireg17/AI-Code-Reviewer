@@ -11,7 +11,7 @@ Short names used below:
 - `[mcp]` https://developers.openai.com/api/docs/guides/tools-connectors-mcp
 - `[api]` https://developers.openai.com/api/reference/resources/responses/methods/create
 - `[pai-docs]` https://pydantic.dev/docs/ai/tools-toolsets/native-tools/ (describes a newer release than 1.107.7)
-- `SP/` = `/Users/osiobomighie/Documents/Developer/AI-Code-Reviewer/.venv/lib/python3.12/site-packages/`
+- `SP/` = `.venv/lib/python3.12/site-packages/`
 
 ## 1. Model support
 

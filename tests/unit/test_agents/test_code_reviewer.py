@@ -6,10 +6,12 @@ import httpx
 import pytest
 from github import Github, GithubException
 from pydantic_ai import RunContext
+from pydantic_ai.models.function import FunctionModel
 
 from src.agents.code_reviewer import (
     add_dynamic_context,
     check_should_review_file,
+    code_review_agent,
     fetch_pr_context,
     get_file_diff,
     get_full_file,
@@ -21,6 +23,7 @@ from src.agents.code_reviewer import (
     validate_review_result,
 )
 from src.models.dependencies import ReviewDependencies
+from src.prompts.code_reviewer_prompt import SYSTEM_PROMPT
 
 
 @pytest.fixture
@@ -431,3 +434,21 @@ class TestValidateReviewResult:
         assert result == mock_result
         assert result.summary.critical_issues == 0
         assert result.summary.recommendation == "APPROVE"
+
+
+async def test_reviewer_searches_only_through_research_docs(review_deps):
+    seen = {}
+
+    def fake(messages, info):
+        seen["params"] = info.model_request_parameters
+        raise RuntimeError("stop")
+
+    with (
+        code_review_agent.override(model=FunctionModel(fake)),
+        pytest.raises(RuntimeError, match="stop"),
+    ):
+        await code_review_agent.run("review", deps=review_deps)
+
+    assert seen["params"].native_tools == []
+    assert "research_docs" in [t.name for t in seen["params"].function_tools]
+    assert "research_docs" in SYSTEM_PROMPT

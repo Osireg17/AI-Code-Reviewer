@@ -92,6 +92,13 @@ class Settings(BaseSettings):
     max_files_per_review: int = Field(
         default=10, description="Maximum number of files to review per PR"
     )
+    research_model: str = Field(
+        default="gpt-6-luna",
+        description="OpenAI model for the search-only research agent",
+    )
+    research_max_calls_per_review: int = Field(
+        default=5, description="Maximum documentation lookups per PR review"
+    )
     max_retries: int = Field(
         default=2, description="Maximum number of retries for API calls"
     )

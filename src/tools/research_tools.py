@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import re
 from collections.abc import Sequence
 from typing import cast
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -18,6 +19,8 @@ logger = logging.getLogger(__name__)
 
 MAX_QUESTION_CHARS = 300
 LOOKUP_TIMEOUT_SECONDS = 90
+# OpenAI's inline citation markers, which leak into structured output as text.
+_CITATION_MARKER = re.compile(r" *\ue200[^\ue201]*\ue201")
 
 
 def _unavailable(reason: str) -> str:
@@ -123,13 +126,13 @@ async def research_docs(ctx: RunContext[ReviewDependencies], question: str) -> s
         sources = [
             url for url in result.output.source_urls if _normalise_url(url) in retrieved
         ]
+        text = _CITATION_MARKER.sub("", result.output.answer)
         if sources:
             listed = "\n".join(f"- {url}" for url in sources)
-            answer = f"{result.output.answer}\n\nSources:\n{listed}"
+            answer = f"{text}\n\nSources:\n{listed}"
         else:
             answer = (
-                f"{result.output.answer}\n\n"
-                "Sources: none verified. Do not cite this in a comment."
+                f"{text}\n\n" "Sources: none verified. Do not cite this in a comment."
             )
     except Exception:
         logger.warning("Research lookup failed", exc_info=True)

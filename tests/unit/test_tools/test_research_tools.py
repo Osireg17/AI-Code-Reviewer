@@ -165,3 +165,21 @@ async def test_answer_without_a_search_is_not_passed_on(ctx):
     assert out == (
         "Research unavailable: no search was made. Continue the review without it."
     )
+
+
+async def test_strips_openai_citation_markers(ctx):
+    marker = "\ue200cite\ue202turn3view0\ue202turn3view1\ue201"
+    parts = [
+        NativeToolCallPart("web_search", {"type": "search"}, tool_call_id="1"),
+        NativeToolReturnPart("web_search", {"status": "completed"}, tool_call_id="1"),
+    ]
+
+    def respond(messages, info):
+        answer = {"answer": f"Check the audience. {marker}\nDone.", "source_urls": []}
+        return ModelResponse(
+            parts=[*parts, ToolCallPart(info.output_tools[0].name, answer)]
+        )
+
+    with research_agent.override(model=FunctionModel(respond)):
+        out = await research_docs(ctx, "q")
+    assert out.startswith("Check the audience.\nDone.\n\nSources:")

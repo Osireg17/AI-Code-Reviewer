@@ -130,3 +130,38 @@ async def test_logs_question_and_search_queries(ctx, caplog):
     await ask(ctx, "How long is the httpx timeout?")
     assert "How long is the httpx timeout?" in caplog.text
     assert "httpx timeout default" in caplog.text
+
+
+def fake_actions(parts, cited):
+    def respond(messages, info):
+        answer = {"answer": "Five seconds.", "source_urls": cited}
+        return ModelResponse(
+            parts=[*parts, ToolCallPart(info.output_tools[0].name, answer)]
+        )
+
+    return FunctionModel(respond)
+
+
+@pytest.mark.parametrize(
+    "status, listed",
+    [("completed", True), ("failed", False), ("incomplete", False)],
+)
+async def test_opened_page_counts_only_if_it_loaded(ctx, status, listed):
+    url = "https://a.dev/x"
+    parts = [
+        NativeToolCallPart(
+            "web_search", {"type": "open_page", "url": url}, tool_call_id="1"
+        ),
+        NativeToolReturnPart("web_search", {"status": status}, tool_call_id="1"),
+    ]
+    with research_agent.override(model=fake_actions(parts, [url])):
+        out = await research_docs(ctx, "q")
+    assert (f"- {url}" in out) is listed
+
+
+async def test_answer_without_a_search_is_not_passed_on(ctx):
+    with research_agent.override(model=fake_actions([], [])):
+        out = await research_docs(ctx, "q")
+    assert out == (
+        "Research unavailable: no search was made. Continue the review without it."
+    )

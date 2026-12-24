@@ -31,14 +31,21 @@ def _normalise_url(url: str) -> str:
     return urlunsplit((parts.scheme, parts.netloc, parts.path.rstrip("/"), query, ""))
 
 
-def _log_searches(messages: Sequence[ModelMessage]) -> set[str]:
-    """Log what the research agent searched and return the pages it retrieved."""
+def _log_searches(messages: Sequence[ModelMessage]) -> tuple[int, set[str]]:
+    """Log what the research agent searched.
+
+    Returns how many search or page actions it made, and the pages it retrieved.
+    A page it tried to open counts only if opening it completed.
+    """
     retrieved: set[str] = set()
+    opened: dict[str, str] = {}
+    actions = 0
     searches = 0
     for message in messages:
         for part in message.parts:
             if isinstance(part, NativeToolCallPart) and part.tool_name == "web_search":
                 action = part.args_as_dict()
+                actions += 1
                 searches += action.get("type") == "search"
                 logger.info(
                     "Research action=%s queries=%s url=%s pattern=%s",
@@ -48,17 +55,20 @@ def _log_searches(messages: Sequence[ModelMessage]) -> set[str]:
                     action.get("pattern"),
                 )
                 if action.get("url"):
-                    retrieved.add(_normalise_url(action["url"]))
+                    opened[part.tool_call_id] = action["url"]
             elif (
                 isinstance(part, NativeToolReturnPart)
                 and part.tool_name == "web_search"
             ):
                 content = cast(dict, part.content)
+                url = opened.get(part.tool_call_id)
+                if url and content.get("status") == "completed":
+                    retrieved.add(_normalise_url(url))
                 for source in content.get("sources") or []:
                     if source.get("url"):
                         retrieved.add(_normalise_url(source["url"]))
     logger.info("Research searches made: %d", searches)
-    return retrieved
+    return actions, retrieved
 
 
 async def research_docs(ctx: RunContext[ReviewDependencies], question: str) -> str:
@@ -100,13 +110,16 @@ async def research_docs(ctx: RunContext[ReviewDependencies], question: str) -> s
             research_agent.run(question, usage_limits=UsageLimits(request_limit=3)),
             timeout=LOOKUP_TIMEOUT_SECONDS,
         )
-        retrieved = _log_searches(result.all_messages())
+        actions, retrieved = _log_searches(result.all_messages())
         usage = result.usage
         logger.info(
             "Research tokens: input=%d output=%d",
             usage.input_tokens,
             usage.output_tokens,
         )
+        if not actions:
+            # Answered from model memory, which this tool exists to replace.
+            return _unavailable("no search was made")
         sources = [
             url for url in result.output.source_urls if _normalise_url(url) in retrieved
         ]

@@ -7,7 +7,7 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import httpx
 from github.PullRequest import PullRequest
@@ -134,7 +134,8 @@ class CodebaseIndexService:
                 try:
                     if self.index:
                         self.index.delete(
-                            filter={"file_path": file.filename}, namespace=namespace
+                            filter=cast(Any, {"file_path": file.filename}),
+                            namespace=namespace,
                         )
                         logger.info(
                             f"Deleted vectors for removed file {file.filename} in namespace {namespace}"
@@ -563,7 +564,7 @@ class CodebaseIndexService:
             raise ValueError(f"Invalid mode '{mode}'")
 
         results_list = []
-        for match in response.matches:
+        for match in cast(Any, response).matches:
             metadata = match.metadata or {}
             text = metadata.get("text", "")
             signature = text.split("\ncalls:")[0] if "\ncalls:" in text else text

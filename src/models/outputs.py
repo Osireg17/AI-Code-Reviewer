@@ -163,3 +163,10 @@ class CodeReviewResult(BaseModel):
             lines.append("")
 
         return "\n".join(lines)
+
+
+class ResearchAnswer(BaseModel):
+    """Answer from the research agent, with the pages it relied on."""
+
+    answer: str
+    source_urls: list[str]
